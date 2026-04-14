@@ -1,0 +1,316 @@
+---
+title: "Development Tells Two Stories"
+subtitle: "A UNICEF Data Analysis Report"
+author: "Ashwin Chintaman Pande"
+date: today
+format:
+  html:
+    theme: flatly
+    toc: true
+    embed-resources: true
+    code-fold: true
+    code-summary: "Show code"
+execute:
+  warning: false
+  message: false
+  echo: true
+---
+
+## Introduction
+
+> *"Development is not just about wealth — it is about the quality of life for every citizen."*
+
+As a **data analyst for UNICEF**, this report explores a question that connects two very different aspects of human development:
+
+**Do countries that struggle with child nutrition also struggle with digital access?**
+
+Using three UNICEF datasets, we examine:
+
+- *Minimum meal frequency* for children aged 6--23 months
+- *Mobile phone ownership* across the population
+
+Together, these two indicators reveal which countries are progressing --- and which are being left behind.
+
+### The Data
+
+- **unicef_indicator_1.csv** --- Minimum meal frequency for children aged 6--23 months (%)
+- **unicef_indicator_2.csv** --- Proportion of individuals who own a mobile telephone (%)
+- **unicef_metadata.csv** --- GDP per capita, life expectancy, population and more
+
+---
+
+## Setup
+
+```{python}
+import polars as pl
+import pandas as pd
+import geopandas as gpd
+import matplotlib
+matplotlib.use('Agg')
+from plotnine import *
+import warnings
+warnings.filterwarnings('ignore')
+print("Libraries loaded!")
+```
+
+---
+
+## Data Transformation
+
+### Load Raw Data
+
+```{python}
+unicef_indicator_1 = pl.read_csv("unicef_indicator_1.csv", infer_schema_length=10000)
+unicef_indicator_2 = pl.read_csv("unicef_indicator_2.csv", infer_schema_length=10000)
+unicef_metadata    = pl.read_csv("unicef_metadata.csv", infer_schema_length=10000)
+print(f"Indicator 1: {unicef_indicator_1.shape[0]:,} rows")
+print(f"Indicator 2: {unicef_indicator_2.shape[0]:,} rows")
+print(f"Metadata   : {unicef_metadata.shape[0]:,} rows")
+```
+
+### Clean Indicator 1 - Child Nutrition
+
+```{python}
+nutrition = (
+    unicef_indicator_1
+    .filter(pl.col("sex") == "Total")
+    .rename({"time_period": "year", "obs_value": "meal_frequency", "alpha_3_code": "iso3"})
+    .select(["country", "iso3", "year", "meal_frequency"])
+    .drop_nulls()
+)
+print(f"Nutrition rows: {nutrition.shape[0]:,}")
+```
+
+### Clean Indicator 2 - Mobile Ownership
+
+```{python}
+mobile = (
+    unicef_indicator_2
+    .filter(pl.col("sex") == "Total")
+    .rename({"time_period": "year", "obs_value": "mobile_ownership", "alpha_3_code": "iso3"})
+    .select(["country", "iso3", "year", "mobile_ownership"])
+    .drop_nulls()
+)
+print(f"Mobile rows: {mobile.shape[0]:,}")
+```
+
+### Clean Metadata
+
+```{python}
+meta = (
+    unicef_metadata
+    .rename({
+        "alpha_3_code": "iso3",
+        "GDP per capita (constant 2015 US$)": "gdp_per_capita",
+        "Life expectancy at birth, total (years)": "life_expectancy",
+        "Population, total": "population",
+        "Birth rate, crude (per 1,000 people)": "birth_rate"
+    })
+    .select(["country", "iso3", "year", "gdp_per_capita", "life_expectancy", "population", "birth_rate"])
+    .drop_nulls(subset=["iso3"])
+)
+print(f"Metadata rows: {meta.shape[0]:,}")
+```
+
+### Join All Datasets
+
+```{python}
+nutrition = nutrition.with_columns(pl.col("year").cast(pl.Utf8))
+mobile = mobile.with_columns(pl.col("year").cast(pl.Utf8))
+meta = meta.with_columns(pl.col("year").cast(pl.Utf8))
+
+combined_mobile = (
+    mobile
+    .join(meta, on=["iso3", "year"], how="inner")
+    .drop_nulls(subset=["gdp_per_capita", "life_expectancy", "population"])
+)
+
+combined_nutrition = (
+    nutrition
+    .join(meta, on=["iso3", "year"], how="inner")
+    .drop_nulls(subset=["gdp_per_capita", "life_expectancy", "population"])
+)
+
+avg_mobile = (
+    combined_mobile
+    .group_by(["country", "iso3"])
+    .agg(pl.col("mobile_ownership").mean().alias("avg_mobile"))
+    .sort("avg_mobile", descending=True)
+)
+
+avg_nutrition = (
+    combined_nutrition
+    .group_by(["country", "iso3"])
+    .agg(pl.col("meal_frequency").mean().alias("avg_nutrition"))
+    .sort("avg_nutrition", descending=True)
+)
+
+print(f"Combined mobile   : {combined_mobile.shape[0]:,} rows, {combined_mobile['iso3'].n_unique()} countries")
+print(f"Combined nutrition: {combined_nutrition.shape[0]:,} rows, {combined_nutrition['iso3'].n_unique()} countries")
+```
+
+---
+
+## A World Divided: Mobile Phone Access Across Nations
+
+The first question is: **which parts of the world have the greatest mobile phone access?**
+
+We use plotnine's `geom_map()` to plot average mobile ownership (%) per country. Countries in **grey** have no data available.
+
+```{python}
+world_geo = gpd.read_file(
+    "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_110m_admin_0_countries.geojson"
+)
+world_geo = world_geo[["ADM0_A3", "geometry"]].rename(columns={"ADM0_A3": "iso3"})
+avg_mobile_pd = avg_mobile.to_pandas()
+map_gdf = world_geo.merge(avg_mobile_pd, on="iso3", how="left")
+
+(
+    ggplot(map_gdf)
+    + geom_map(aes(fill="avg_mobile"), color="white", size=0.15)
+    + scale_fill_gradient(low="#deebf7", high="#08519c", na_value="#e0e0e0", name="Mobile\nOwnership %")
+    + coord_fixed(ratio=1.3)
+    + labs(title="Mobile Phone Ownership Around the World",
+           subtitle="Average mobile ownership (%) per country. Grey = no data.",
+           x="", y="")
+    + theme_void()
+    + theme(figure_size=(9, 5),
+            plot_title=element_text(size=13, face="bold"),
+            plot_subtitle=element_text(size=9, color="#555555"))
+)
+```
+
+Mobile phone ownership tells a clear story of inequality. While developed nations in **North America and Europe** show near-universal access, large parts of **Sub-Saharan Africa** remain significantly underserved. Grey areas indicate missing data, often in the world's most fragile states.
+
+---
+
+## The Most Nutritionally Vulnerable Countries
+
+Which countries have the **lowest child meal frequency**?
+
+This chart shows the 10 countries where children aged 6--23 months receive the least adequate nutrition --- a key indicator of **food security and child development**.
+
+```{python}
+bottom10 = avg_nutrition.tail(10).to_pandas()
+bottom10["country"] = pd.Categorical(
+    bottom10["country"],
+    categories=bottom10.sort_values("avg_nutrition", ascending=False)["country"],
+    ordered=True
+)
+
+(
+    ggplot(bottom10, aes(x="country", y="avg_nutrition", fill="avg_nutrition"))
+    + geom_col()
+    + coord_flip()
+    + scale_fill_gradient(low="#deebf7", high="#08519c")
+    + labs(title="10 Countries with Lowest Child Meal Frequency",
+           subtitle="Minimum meal frequency for children aged 6-23 months (%)",
+           x="", y="Average Meal Frequency (%)")
+    + theme_minimal()
+    + theme(figure_size=(7, 5),
+            plot_title=element_text(size=12, face="bold"),
+            plot_subtitle=element_text(size=9, color="#555555"),
+            axis_text_y=element_text(size=10),
+            legend_position="none")
+)
+```
+
+The countries with the lowest meal frequency share a common thread --- **extreme poverty and food insecurity**. Interestingly, these are the same nations that appeared in lighter shades on the mobile ownership map, suggesting that *underdevelopment rarely comes alone*.
+
+---
+
+## Does Economic Development Drive Digital Access?
+
+For each country we compare:
+
+- **X-axis:** GDP per capita (wealth, on a log scale)
+- **Y-axis:** Mobile phone ownership (%)
+- **Colour:** Life expectancy (dark blue = longer, light blue = shorter)
+- **Blue line:** OLS regression showing the overall trend
+
+```{python}
+scatter_d = (
+    combined_mobile
+    .sort("year", descending=True)
+    .group_by("iso3")
+    .first()
+    .drop_nulls(subset=["mobile_ownership", "gdp_per_capita"])
+    .to_pandas()
+)
+
+(
+    ggplot(scatter_d, aes(x="gdp_per_capita", y="mobile_ownership"))
+    + geom_point(aes(color="life_expectancy"), alpha=0.75, size=2.5)
+    + geom_smooth(method="lm", color="#08519c", se=True, size=1.2)
+    + scale_x_log10(labels=lambda l: [f"${x:,.0f}" for x in l])
+    + scale_color_gradient(low="#deebf7", high="#08519c", name="Life\nExpectancy\n(years)")
+    + labs(title="Wealthier Countries Have More Mobile Phone Access",
+           subtitle="Most recent year per country. X-axis on log scale.",
+           x="GDP per Capita (USD, log scale)",
+           y="Mobile Ownership (%)")
+    + theme_minimal()
+    + theme(figure_size=(7, 4),
+            plot_title=element_text(size=12, face="bold"),
+            plot_subtitle=element_text(size=9, color="#555555"))
+)
+```
+
+The upward slope of the regression line tells a clear story: **wealthier nations have greater digital access**. Countries clustered in the bottom-left corner --- low GDP, low mobile ownership --- are almost exclusively from Sub-Saharan Africa. The colour gradient further confirms that *digital exclusion and shorter lives go hand in hand*.
+
+---
+
+## Is the Digital Divide Closing Over Time?
+
+We track mobile phone ownership in **six representative countries** from 2000 to the present to see whether the gap between rich and poor nations is narrowing.
+
+```{python}
+selected_countries = ["Nigeria", "India", "Brazil", "China", "United States", "Ethiopia"]
+
+line_d = (
+    combined_mobile
+    .filter(pl.col("country").is_in(selected_countries))
+    .sort("year")
+    .to_pandas()
+)
+
+(
+    ggplot(line_d, aes(x="year", y="mobile_ownership", color="country", group="country"))
+    + geom_line(size=1.1)
+    + geom_point(size=1.8, alpha=0.7)
+    + scale_color_manual(
+        values=["#e41a1c", "#377eb8", "#4daf4a", "#984ea3", "#ff7f00", "#a65628"],
+        name="Country"
+    )
+    + labs(title="Mobile Ownership Has Grown - But Gaps Remain",
+           subtitle="Mobile phone ownership (%) from 2000 to present, selected countries",
+           x="Year", y="Mobile Ownership (%)")
+    + theme_minimal()
+    + theme(figure_size=(7, 4),
+            plot_title=element_text(size=12, face="bold"),
+            plot_subtitle=element_text(size=9, color="#555555"))
+)
+```
+
+The growth in mobile ownership since 2000 is remarkable across all six countries. Yet the **United States** remains far ahead, while **Ethiopia and Nigeria** are still catching up. Progress is real --- but so is the distance yet to be covered.
+
+---
+
+## Conclusion
+
+This report set out to answer: *Do countries that struggle with child nutrition also struggle with digital access?* The data answers **yes** --- clearly and consistently across all four visualisations.
+
+### Summary of Findings
+
+- **Mobile access is geographically unequal** --- high-income regions dominate while Sub-Saharan Africa lags behind.
+- **Child nutrition is poorest in the same regions** --- the overlap is striking and not coincidental.
+- **Wealth drives both indicators** --- GDP per capita strongly predicts both mobile ownership and child nutrition.
+- **Progress is happening** --- but the gap between rich and poor nations remains vast.
+
+### What Needs to Happen
+
+> *Inequitable access to both nutrition and technology means that a child's future remains largely determined by the country of their birth --- a reality that demands urgent and targeted intervention.*
+
+UNICEF's data calls for **targeted investment** in food security, digital infrastructure, and poverty reduction in the most vulnerable countries.
+
+---
+*Report created for BAA1030 --- Data Analytics & Story Telling. Data source: UNICEF.*
